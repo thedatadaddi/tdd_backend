@@ -27,42 +27,48 @@ const getEasternDate = () => {
   return `${year}-${month}-${day}`;
 };
 
-// Function to get GPU data with JOIN on today's date in EST
-const getGpuInfo = async (source_name) => {
-  const estDate = getEasternDate(); // Function to get today's date in EST
-  let whereClause = ['p.date_checked = $1']; // Always filter by today's date
-  let params = [estDate];
-
-  if (source_name !== 'all') {
-    whereClause.push('p.source_name = $' + (params.length + 1));
-    params.push(source_name);
-  }
-
-  // Join conditions dynamically
-  const whereSQL = whereClause.length > 0 ? 'WHERE ' + whereClause.join(' AND ') : '';
-
-  // Construct the query dynamically
+// Read the latest valid price for each GPU/source, never requiring a daily run.
+const getGpuInfo = async (source_name = 'ebay') => {
+  const today = getEasternDate();
   const query = `
-    SELECT g.*, p.price_id, p.source_name, p.date_checked, 
-           p.price_avg, p.price_med, p.price_best, p.link_best
-    FROM gpu_info AS g
-    INNER JOIN price_info AS p USING (gpu_id)
-    ${whereSQL};
+    WITH chosen_sources AS (
+      SELECT $2::text AS source_name WHERE $2 <> 'all'
+      UNION
+      SELECT DISTINCT source_name FROM price_info WHERE $2 = 'all'
+      UNION SELECT 'ebay' WHERE $2 = 'all' AND NOT EXISTS (SELECT 1 FROM price_info)
+    )
+    SELECT g.*, p.price_id, s.source_name, p.date_checked,
+           p.price_avg, p.price_med, p.price_best, p.link_best, p.collected_at,
+           CASE WHEN p.price_id IS NULL THEN 'unavailable'
+                WHEN p.date_checked = $1::date THEN 'current'
+                ELSE 'stale' END AS price_status,
+           ($1::date - p.date_checked) AS price_age_days,
+           CASE WHEN t.price_id IS NULL THEN 'missing'
+                WHEN t.collection_status IS NOT NULL THEN t.collection_status
+                WHEN t.price_med > 0 AND t.price_med < 'Infinity'::real
+                  AND t.price_best > 0 AND t.price_best < 'Infinity'::real THEN 'priced'
+                ELSE 'unknown' END AS today_collection_status
+    FROM gpu_info AS g CROSS JOIN chosen_sources AS s
+    LEFT JOIN LATERAL (
+      SELECT price_id, date_checked, price_avg, price_med, price_best, link_best, collected_at
+      FROM price_info
+      WHERE gpu_id = g.gpu_id AND source_name = s.source_name AND date_checked <= $1::date
+        AND price_med > 0 AND price_med < 'Infinity'::real
+        AND price_best > 0 AND price_best < 'Infinity'::real
+      ORDER BY date_checked DESC, price_id DESC LIMIT 1
+    ) AS p ON true
+    LEFT JOIN price_info AS t ON t.gpu_id = g.gpu_id AND t.source_name = s.source_name
+      AND t.date_checked = $1::date
+    ORDER BY g.gpu_id, s.source_name;
   `;
-
-  try {
-    const result = await pool.query(query, params);
-    return result.rows;
-  } catch (error) {
-    console.error('Error executing query', error);
-    throw error;
-  }
+  const result = await pool.query(query, [today, source_name]);
+  return result.rows;
 };
 
 const getPriceTsData = async (source_name, gpu_id) => {
 
-  let whereClause = [];
-  let params = [];
+  let whereClause = ['date_checked <= $1'];
+  let params = [getEasternDate()];
 
   if (source_name !== 'all') {
     whereClause.push('source_name = $' + (params.length + 1));
@@ -79,8 +85,13 @@ const getPriceTsData = async (source_name, gpu_id) => {
 
   // Construct the query dynamically
   const query = `
-    SELECT * FROM price_info
-    ${whereSQL};
+    SELECT price_id, source_name, date_checked, gpu_id,
+      CASE WHEN price_avg > 0 AND price_avg < 'Infinity'::real THEN price_avg END AS price_avg,
+      CASE WHEN price_med > 0 AND price_med < 'Infinity'::real THEN price_med END AS price_med,
+      CASE WHEN price_best > 0 AND price_best < 'Infinity'::real THEN price_best END AS price_best,
+      link_best, collection_status, collected_at, eligible_listing_count
+    FROM price_info
+    ${whereSQL} ORDER BY date_checked, price_id;
   `;
 
   try {
@@ -101,9 +112,9 @@ const getGpuPriceMinMax = async (source_name, column_name, gpu_id) => {
     throw new Error('Invalid column name');
   }
 
-  // Dynamically construct the WHERE clause
-  let whereClause = [];
-  let params = [];
+  // Exclude unavailable and future prices from range filters.
+  let whereClause = ['date_checked <= $1', `${column_name} > 0`, `${column_name} < 'Infinity'::real`];
+  let params = [getEasternDate()];
 
   if (source_name !== 'all') {
     whereClause.push('source_name = $' + (params.length + 1));
