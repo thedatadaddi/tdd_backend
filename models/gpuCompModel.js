@@ -39,6 +39,8 @@ const getGpuInfo = async (source_name = 'ebay') => {
     )
     SELECT g.*, p.price_id, s.source_name, p.date_checked,
            p.price_avg, p.price_med, p.price_best, p.link_best, p.collected_at,
+           p.pricing_version, p.seller_count, p.price_reference,
+           t.seller_count AS today_seller_count,
            CASE WHEN p.price_id IS NULL THEN 'unavailable'
                 WHEN p.date_checked = $1::date THEN 'current'
                 ELSE 'stale' END AS price_status,
@@ -50,9 +52,18 @@ const getGpuInfo = async (source_name = 'ebay') => {
                 ELSE 'unknown' END AS today_collection_status
     FROM gpu_info AS g CROSS JOIN chosen_sources AS s
     LEFT JOIN LATERAL (
-      SELECT price_id, date_checked, price_avg, price_med, price_best, link_best, collected_at
+      SELECT price_id, date_checked, price_avg, price_med, price_best, link_best, collected_at,
+             pricing_version, seller_count, price_reference
       FROM price_info
       WHERE gpu_id = g.gpu_id AND source_name = s.source_name AND date_checked <= $1::date
+        -- Once a GPU has moved to the new rules, only fall back to a price
+        -- collected under those rules. Legacy rows remain in the history API.
+        AND pricing_version = (
+          SELECT last_run.pricing_version FROM price_info last_run
+          WHERE last_run.gpu_id = g.gpu_id AND last_run.source_name = s.source_name
+            AND last_run.date_checked <= $1::date
+          ORDER BY last_run.date_checked DESC LIMIT 1
+        )
         AND price_med > 0 AND price_med < 'Infinity'::real
         AND price_best > 0 AND price_best < 'Infinity'::real
       ORDER BY date_checked DESC, price_id DESC LIMIT 1
@@ -89,7 +100,8 @@ const getPriceTsData = async (source_name, gpu_id) => {
       CASE WHEN price_avg > 0 AND price_avg < 'Infinity'::real THEN price_avg END AS price_avg,
       CASE WHEN price_med > 0 AND price_med < 'Infinity'::real THEN price_med END AS price_med,
       CASE WHEN price_best > 0 AND price_best < 'Infinity'::real THEN price_best END AS price_best,
-      link_best, collection_status, collected_at, eligible_listing_count
+      link_best, collection_status, collected_at, eligible_listing_count,
+      pricing_version, seller_count, price_reference
     FROM price_info
     ${whereSQL} ORDER BY date_checked, price_id;
   `;
